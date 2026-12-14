@@ -2,9 +2,90 @@ from rest_framework import serializers
 from django.db import transaction
 from .models import Candidate, Employer
 from django.contrib.auth import get_user_model
+from datetime import datetime, timedelta, time
+
+from django.utils import timezone
+
+from rest_framework_simplejwt.serializers import (
+    TokenObtainPairSerializer,
+    TokenRefreshSerializer,
+)
+
+from rest_framework_simplejwt.tokens import (
+    AccessToken,
+    RefreshToken,
+)
 
 
 User = get_user_model()
+
+
+# Calculate today's next midnight
+def get_next_midnight():
+
+    current_timezone = timezone.get_current_timezone()
+
+    tomorrow = timezone.localdate() + timedelta(days=1)
+
+    midnight = datetime.combine(
+        tomorrow,
+        time.min
+    )
+
+    return timezone.make_aware(
+        midnight,
+        current_timezone
+    )
+
+
+# Set token expiration to midnight
+def update_token_expiration(token_string, token_class):
+
+    token = token_class(token_string)
+
+    midnight = get_next_midnight()
+
+    token.set_exp(
+        from_time=midnight,
+        lifetime=timedelta(seconds=0)
+    )
+
+    return str(token)
+
+
+# Custom Login Serializer
+class DailyTokenObtainPairSerializer(TokenObtainPairSerializer):
+
+    def validate(self, attrs):
+
+        data = super().validate(attrs)
+
+        data['access'] = update_token_expiration(
+            data['access'],
+            AccessToken
+        )
+
+        data['refresh'] = update_token_expiration(
+            data['refresh'],
+            RefreshToken
+        )
+
+        return data
+
+
+# Custom Refresh Serializer
+class DailyTokenRefreshSerializer(TokenRefreshSerializer):
+
+    def validate(self, attrs):
+
+        data = super().validate(attrs)
+
+        data['access'] = update_token_expiration(
+            data['access'],
+            AccessToken
+        )
+
+        return data
 
 
 class RegisterSerializer(serializers.ModelSerializer):

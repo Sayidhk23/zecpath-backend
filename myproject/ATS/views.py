@@ -11,7 +11,7 @@ from django_filters.rest_framework import DjangoFilterBackend
 from .pagination import JobPagination
 from rest_framework.exceptions import ValidationError
 
-from .models import Job, Application, ApplicationStatusHistory
+from .models import Job, Application, ApplicationStatusHistory, SavedJob, Interview
 from .serializers import JobSerializer, ApplicationSerializer
 from services.job_service import create_job
 from rest_framework.permissions import IsAuthenticated, AllowAny
@@ -783,3 +783,397 @@ class EmployerDashboardAnalyticsAPI(APIView):
             }
 
         }, status=status.HTTP_200_OK)
+
+
+class CandidateDashboardAPI(APIView):
+
+    permission_classes = [IsAuthenticated, IsCandidate]
+
+    def get(self, request):
+
+        candidate = request.user.candidate_profile
+
+        applications = Application.objects.filter(
+            candidate=candidate
+        )
+
+        total_applications = applications.count()
+
+        applied = applications.filter(
+            status__iexact="applied"
+        ).count()
+
+        shortlisted = applications.filter(
+            status__iexact="shortlisted"
+        ).count()
+
+        interviews = applications.filter(
+            status__iexact="interview"
+        ).count()
+
+        rejected = applications.filter(
+            status__iexact="rejected"
+        ).count()
+
+        return Response({
+            "success": True,
+            "message": "Candidate dashboard retrieved successfully.",
+            "dashboard": {
+                "total_applications": total_applications,
+                "applied": applied,
+                "shortlisted": shortlisted,
+                "interviews": interviews,
+                "rejected": rejected
+            }
+        }, status=status.HTTP_200_OK)
+
+
+
+class CandidateAppliedJobsAPI(APIView):
+
+    permission_classes = [IsAuthenticated, IsCandidate]
+
+    def get(self, request):
+
+        candidate = request.user.candidate_profile
+
+        applications = Application.objects.filter(
+            candidate=candidate
+        ).select_related(
+            "job"
+        ).order_by("-applied_at")
+
+        jobs = []
+
+        for application in applications:
+
+            jobs.append({
+                "application_id": application.id,
+                "job_id": application.job.id,
+                "job_title": application.job.title,
+                "department": application.job.department,
+                "location": application.job.location,
+                "application_status": application.status,
+                "applied_at": application.applied_at
+            })
+
+        return Response({
+            "success": True,
+            "message": "Applied jobs retrieved successfully.",
+            "total_applications": len(jobs),
+            "applications": jobs
+        }, status=status.HTTP_200_OK)
+
+
+
+class SaveJobAPI(APIView):
+
+    permission_classes = [IsAuthenticated, IsCandidate]
+
+    def post(self, request):
+
+        candidate = request.user.candidate_profile
+
+        job_id = request.data.get("job_id")
+
+        if not job_id:
+            return Response({
+                "success": False,
+                "message": "Job ID is required."
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            job = Job.objects.get(
+                id=job_id,
+                is_active=True,
+                status="published"
+            )
+        except Job.DoesNotExist:
+            return Response({
+                "success": False,
+                "message": "Job not found or unavailable."
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        saved_job, created = SavedJob.objects.get_or_create(
+            candidate=candidate,
+            job=job
+        )
+
+        if not created:
+            return Response({
+                "success": False,
+                "message": "Job already saved."
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response({
+            "success": True,
+            "message": "Job saved successfully.",
+            "saved_job_id": saved_job.id,
+            "job_id": job.id,
+            "job_title": job.title
+        }, status=status.HTTP_201_CREATED)
+
+    # This is area we already saved job get see area
+
+    def get(self, request):
+
+        candidate = request.user.candidate_profile
+
+        saved_jobs = SavedJob.objects.filter(
+            candidate=candidate
+        ).select_related(
+            "job"
+        ).order_by("-created_at")
+
+        jobs = []
+
+        for saved in saved_jobs:
+
+            jobs.append({
+                "saved_job_id": saved.id,
+                "job_id": saved.job.id,
+                "job_title": saved.job.title,
+                "department": saved.job.department,
+                "location": saved.job.location,
+                "salary": saved.job.salary_min,
+                "saved_at": saved.created_at
+            })
+
+        return Response({
+            "success": True,
+            "message": "Saved jobs retrieved successfully.",
+            "total_saved_jobs": len(jobs),
+            "saved_jobs": jobs
+        }, status=status.HTTP_200_OK)
+
+
+
+class RemoveSavedJobAPI(APIView):
+
+    permission_classes = [IsAuthenticated, IsCandidate]
+
+    def delete(self, request, saved_job_id):
+
+        candidate = request.user.candidate_profile
+
+        try:
+            saved_job = SavedJob.objects.get(
+                id=saved_job_id,
+                candidate=candidate
+            )
+
+        except SavedJob.DoesNotExist:
+            return Response({
+                "success": False,
+                "message": "Saved job not found."
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        job_title = saved_job.job.title
+
+        saved_job.delete()
+
+        return Response({
+            "success": True,
+            "message": "Saved job removed successfully.",
+            "job_title": job_title
+        }, status=status.HTTP_200_OK)
+
+
+
+class CandidateApplicationTrackingAPI(APIView):
+
+    permission_classes = [IsAuthenticated, IsCandidate]
+
+    def get(self, request, application_id):
+
+        candidate = request.user.candidate_profile
+
+        try:
+            application = Application.objects.select_related(
+                "job"
+            ).get(
+                id=application_id,
+                candidate=candidate
+            )
+
+        except Application.DoesNotExist:
+            return Response({
+                "success": False,
+                "message": "Application not found."
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        history = ApplicationStatusHistory.objects.filter(
+            application=application
+        ).order_by("changed_at")
+
+        timeline = []
+
+        # Initial application event
+        timeline.append({
+            "status": "Applied",
+            "note": "Application submitted",
+            "timestamp": application.applied_at
+        })
+
+        # Previous status changes
+        for record in history:
+
+            timeline.append({
+                "old_status": record.old_status,
+                "status": record.new_status,
+                "note": record.note,
+                "timestamp": record.changed_at
+            })
+
+        return Response({
+            "success": True,
+            "message": "Application tracking retrieved successfully.",
+
+            "application": {
+                "application_id": application.id,
+                "job_id": application.job.id,
+                "job_title": application.job.title,
+                "department": application.job.department,
+                "location": application.job.location,
+                "current_status": application.status,
+                "applied_at": application.applied_at
+            },
+
+            "total_timeline_events": len(timeline),
+            "timeline": timeline
+
+        }, status=status.HTTP_200_OK)
+
+
+
+class CandidateInterviewListAPI(APIView):
+
+    permission_classes = [IsAuthenticated, IsCandidate]
+
+    def get(self, request):
+
+        candidate = request.user.candidate_profile
+
+        interviews = Interview.objects.filter(
+            application__candidate=candidate
+        ).select_related(
+            "application",
+            "application__job"
+        ).order_by("-scheduled_at")
+
+        interview_list = []
+
+        for interview in interviews:
+
+            interview_list.append({
+                "interview_id": interview.id,
+                "application_id": interview.application.id,
+                "job_id": interview.application.job.id,
+                "job_title": interview.application.job.title,
+                "scheduled_at": interview.scheduled_at,
+                "interview_type": interview.interview_type,
+                "duration_minutes": interview.duration_minutes,
+                "meeting_link": interview.meeting_link,
+                "location": interview.location,
+                "status": interview.status,
+                "notes": interview.notes
+            })
+
+        return Response({
+            "success": True,
+            "message": "Candidate interviews retrieved successfully.",
+            "total_interviews": len(interview_list),
+            "interviews": interview_list
+        }, status=status.HTTP_200_OK)
+
+
+class CandidateRecommendedJobsAPI(APIView):
+
+    permission_classes = [IsAuthenticated, IsCandidate]
+
+    def get(self, request):
+
+        # Get logged-in candidate profile
+        candidate = request.user.candidate_profile
+
+        # Read candidate skills
+        candidate_skills = {
+            skill.strip().casefold()
+            for skill in candidate.skills.split(",")
+            if skill.strip()
+        }
+
+        # Candidate has not added skills
+        if not candidate_skills:
+            return Response({
+                "success": True,
+                "message": "Please update your profile skills to get job recommendations.",
+                "total_recommendations": 0,
+                "recommendations": []
+            })
+
+        # Get jobs already applied for
+        applied_job_ids = Application.objects.filter(
+            candidate=candidate
+        ).values_list("job_id", flat=True)
+
+        # Get available jobs
+        jobs = Job.objects.filter(
+            status="published",
+            is_active=True
+        ).exclude(
+            id__in=applied_job_ids
+        )
+
+        recommendations = []
+
+        for job in jobs:
+
+            # Read required job skills
+            required_skills = [
+                skill.strip()
+                for skill in job.skills.split(",")
+                if skill.strip()
+            ]
+
+            if not required_skills:
+                continue
+
+            # Find matching skills
+            matching_skills = [
+                skill
+                for skill in required_skills
+                if skill.casefold() in candidate_skills
+            ]
+
+            # Calculate match percentage
+            match_percentage = round(
+                (len(matching_skills) / len(required_skills)) * 100
+            )
+
+            # Recommend jobs with at least one matching skill
+            if matching_skills:
+
+                recommendations.append({
+                    "job_id": job.id,
+                    "title": job.title,
+                    "department": job.department,
+                    "location": job.location,
+                    "matching_skills": matching_skills,
+                    "total_required_skills": len(required_skills),
+                    "match_percentage": match_percentage
+                })
+
+        # Highest matching jobs first
+        recommendations.sort(
+            key=lambda item: item["match_percentage"],
+            reverse=True
+        )
+
+        return Response({
+            "success": True,
+            "message": "Recommended jobs retrieved successfully.",
+            "total_recommendations": len(recommendations),
+            "recommendations": recommendations
+        })
+    
